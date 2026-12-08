@@ -18,6 +18,11 @@ on:
         description: 'App or wear'
         required: true
         default: 'app'
+      variant:
+        type: string
+        description: 'Build variant (full, aapsclient, aapsclient2, aapsclient3)'
+        required: false
+        default: 'full'
       keyStoreContent:
         type: string
         description: 'Base64 encoded keystore file'
@@ -74,13 +79,33 @@ jobs:
           distribution: 'temurin'
           cache: 'gradle'
 
+      - name: Resolve build variant
+        shell: bash
+        env:
+          INPUT_FLAVOR: ${{ inputs.flavor }}
+          INPUT_VARIANT: ${{ inputs.variant }}
+        run: |
+          MODULE=$([ "$INPUT_FLAVOR" = "wear" ] && echo wear || echo app)
+          VARIANT="${INPUT_VARIANT:-full}"
+          case "$VARIANT" in
+            full|aapsclient|aapsclient2|aapsclient3) ;;
+            *) echo "::error::Unknown variant: $VARIANT"; exit 1 ;;
+          esac
+          if [ "$MODULE" = "wear" ] && [ "$VARIANT" != "full" ]; then
+            echo "::error::The wear app can only be built as full variant"; exit 1
+          fi
+          echo "MODULE=$MODULE" >> $GITHUB_ENV
+          echo "VARIANT=$VARIANT" >> $GITHUB_ENV
+          # Gradle task names use the capitalized flavor, e.g. assembleAapsclient2Release
+          echo "GRADLE_TASK=$MODULE:assemble${VARIANT^}Release" >> $GITHUB_ENV
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
       - name: Build with Gradle
         # Same memory limits as the upstream CI, the defaults of AAPS exhaust the memory of the runner
         run: |
-          ./gradlew ${{ inputs.flavor == 'wear' && 'wear' || 'app' }}:assembleFullRelease \
+          ./gradlew $GRADLE_TASK \
             -Dorg.gradle.jvmargs="-Xmx8g -XX:+UseParallelGC -Xss4m" \
             -Dkotlin.daemon.jvm.options="-Xmx2g" \
             -Dkotlin.compiler.execution.strategy="in-process" \
@@ -97,7 +122,7 @@ jobs:
         uses: r0adkll/sign-android-release@v1
         id: sign_app
         with:
-          releaseDirectory: ${{ inputs.flavor == 'wear' && 'wear' || 'app' }}/build/outputs/apk/full/release
+          releaseDirectory: ${{ env.MODULE }}/build/outputs/apk/${{ env.VARIANT }}/release
           signingKeyBase64: ${{ inputs.keyStoreContent }}
           keyStorePassword: ${{ inputs.keyStorePassword }}
           alias: ${{ inputs.keyAlias }}
@@ -112,14 +137,21 @@ jobs:
           AAPS_VERSION=$(grep 'const val appVersion' buildSrc/src/main/kotlin/Versions.kt | awk -F'"' '{print $2}' )
           echo "AAPS version: $AAPS_VERSION"
           echo "AAPS_VERSION=$AAPS_VERSION" >> $GITHUB_ENV
-          echo "AAPS_APK_FILE=AndroidAPS${{ inputs.flavor == 'wear' && '-wear' || '' }}-$AAPS_VERSION.apk" >> $GITHUB_ENV
+          # e.g. AndroidAPS-4.0.1, AndroidAPS-wear-4.0.1 or AndroidAPS-aapsclient-4.0.1
+          PREFIX="AndroidAPS"
+          [ "$MODULE" = "wear" ] && PREFIX="$PREFIX-wear"
+          [ "$VARIANT" != "full" ] && PREFIX="$PREFIX-$VARIANT"
+          AAPS_BUILD_NAME="$PREFIX-$AAPS_VERSION"
+          AAPS_APK_FILE="$AAPS_BUILD_NAME.apk"
+          echo "AAPS_BUILD_NAME=$AAPS_BUILD_NAME" >> $GITHUB_ENV
+          echo "AAPS_APK_FILE=$AAPS_APK_FILE" >> $GITHUB_ENV
           echo "AAPS APK file: $AAPS_APK_FILE"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         if: ${{ inputs.uploadAsArtifact == true }}
         with:
-          name: 'AndroidAPS-${{env.AAPS_VERSION}}'
+          name: ${{ env.AAPS_BUILD_NAME }}
           path: ${{steps.sign_app.outputs.signedReleaseFile}}
           retention-days: 1
 
